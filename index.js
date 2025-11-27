@@ -1,15 +1,47 @@
 // server.js
+import bodyParser from "body-parser";
+import cookie from "cookie";
+import express from "express";
 import http from "http";
+import jwt from "jsonwebtoken";
 import { v4 as uuidv4 } from "uuid";
 import { WebSocketServer } from "ws";
-
-const server = http.createServer();
-const wss = new WebSocketServer({ server });
 
 const DEFAULT_ROOM = "lobby";
 const MAX_NAME_LEN = 32;
 const MAX_MSG_BYTES = 1024;
+const JWT_SECRET = process.env.JWT_SECRET;
+const PONG_TIMEOUT_MS = process.env.PONG_TIMEOUT_MS;
+const HEARTBEAT_INTERVAL_MS = process.env.HEARTBEAT_INTERVAL_MS;
 
+const app = express();
+app.use(bodyParser.json())
+
+app.post("/login", (req, res) => {
+    const { username, password } = req.body;
+    if (username !== "test" || password !== "password123") {
+        return res.status(401).json({ error: "Invalid credentials" });
+    }
+    console.log(JWT_SECRET)
+    const token = jwt.sign(
+        { sub: "user-001", name: "test", roles: ["user"] },
+        JWT_SECRET,
+        { expiresIn: "15m" }
+    );
+
+    res.cookie("session", token, {
+        httpOnly: true,
+        secure: false,
+        sameSite: "strict",
+        maxAge: 15 * 60 * 1000,
+        path: "/",
+    });
+
+    res.json({ message: "Logged in" });
+});
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
 // --- helpers: names ---
 function normalizeName(name) {
     return String(name || "").trim().replace(/\s+/g, " ").slice(0, MAX_NAME_LEN);
@@ -182,14 +214,65 @@ function handleIncoming(ws, raw) {
     }
 }
 
+
+server.on("upgrade", (req, socket, hand) => {
+    try {
+        // const origin = req.headers.origin;
+        // if (!ALLOWED_ORIGINS.has(origin)) {
+        //     socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        //     socket.destroy();
+        //     return;
+        // }
+        const cookies = cookie.parse(req.headers.cookie || "");
+        const token = cookies.session;
+
+        if (!token) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+        }
+
+        let payload;
+        try {
+            payload = jwt.verify(token, JWT_SECRET);
+        } catch (err) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+        }
+
+        wss.handleUpgrade(req, socket, hand, (ws) => {
+            ws.user = {
+                id: payload.sub,
+                name: payload.name,
+                roles: payload.roles,
+            };
+            wss.emit("connection", ws, req)
+        })
+    } catch (err) {
+        console.error("Upgrade error", err);
+        socket.destroy();
+
+    }
+})
 // --- on connection ---
 wss.on("connection", (ws) => {
+    if (!ws.user) {
+        // should not happen; as a safety fallback, close
+        ws.close(1008, "unauthorized");
+        return;
+    }
     // initialize
-    ws.username = makeUniqueName("anon");
+    ws.username = makeUniqueName(ws.user.name || "anon");
     ws.rooms = new Set();
+    ws._lastPong = Date.now();
 
     // auto-join default room
     addClientToRoom(ws, DEFAULT_ROOM);
+
+    ws.on("pong", () => {
+        ws._lastPong = Date.now();
+    });
 
     // greet
     ws.send(JSON.stringify({ type: "system", text: `Welcome "${ws.username}". You have been joined to "${DEFAULT_ROOM}". Set your name: /name <name> or JSON {"type":"setName","name":"..."} ` }));
@@ -212,10 +295,19 @@ wss.on("connection", (ws) => {
     });
 });
 
-// optional: expose a simple HTTP health endpoint
-server.on("request", (req, res) => {
-    if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
-    res.writeHead(200); res.end("ws rooms server\n");
-});
+const heartbeatInterval = setInterval(() => {
+    for (const ws of wss.clients) {
+        if (ws.readyState !== ws.OPEN) continue;
+        if (Date.now() - (ws._lastPong || 0) > PONG_TIMEOUT_MS) {
+            console.warn("terminating stale connection for", ws.username || ws.user?.id);
+            try { ws.terminate(); } catch (e) { }
+            continue;
+        }
+        try { ws.ping(); } catch (e) { }
+    }
+}, HEARTBEAT_INTERVAL_MS)
+
+app.get("/health", (req, res) => res.status(200).send("ok"));
+app.get("/", (req, res) => res.status(200).send("ws rooms server\n"));
 
 server.listen(8080, () => console.log("Server listening on :8080"));
