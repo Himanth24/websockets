@@ -6,6 +6,7 @@ import http from "http";
 import jwt from "jsonwebtoken";
 import { v4 as uuidv4 } from "uuid";
 import { WebSocketServer } from "ws";
+import { TokenBucket } from "./rate-limiter.js";
 
 const DEFAULT_ROOM = "lobby";
 const MAX_NAME_LEN = 32;
@@ -13,6 +14,14 @@ const MAX_MSG_BYTES = 1024;
 const JWT_SECRET = process.env.JWT_SECRET;
 const PONG_TIMEOUT_MS = process.env.PONG_TIMEOUT_MS;
 const HEARTBEAT_INTERVAL_MS = process.env.HEARTBEAT_INTERVAL_MS;
+const DEFAULT_CAPACITY = 20;
+const DEFAULT_REFILL_TOKENS_PER_SEC = 2;
+
+const metrics = {
+    messagesReceived: 0,
+    messagesDropped: 0,
+    rateLimitExceeded: 0,
+};
 
 const app = express();
 app.use(bodyParser.json())
@@ -22,7 +31,6 @@ app.post("/login", (req, res) => {
     if (username !== "test" || password !== "password123") {
         return res.status(401).json({ error: "Invalid credentials" });
     }
-    console.log(JWT_SECRET)
     const token = jwt.sign(
         { sub: "user-001", name: "test", roles: ["user"] },
         JWT_SECRET,
@@ -266,6 +274,7 @@ wss.on("connection", (ws) => {
     ws.username = makeUniqueName(ws.user.name || "anon");
     ws.rooms = new Set();
     ws._lastPong = Date.now();
+    ws.rateBucket = new TokenBucket(DEFAULT_CAPACITY, DEFAULT_REFILL_TOKENS_PER_SEC);
 
     // auto-join default room
     addClientToRoom(ws, DEFAULT_ROOM);
@@ -279,6 +288,19 @@ wss.on("connection", (ws) => {
     broadcastSystemToRoom(DEFAULT_ROOM, `User "${ws.username}" joined ${DEFAULT_ROOM}`);
 
     ws.on("message", (raw) => {
+        metrics.messagesReceived++;
+        const { ok, remaining } = ws.rateBucket.consume(1);
+        if (!ok) {
+            metrics.rateLimitExceeded++;
+            metrics.messagesDropped++;
+            const retryMs = ws.rateBucket.timeUntil(1);
+            try {
+                ws.close(4008, `rate limit exceeded; retry in ${retryMs}ms`);
+            } catch (e) {
+                ws.terminate();
+            }
+            return;
+        }
         try { handleIncoming(ws, raw); }
         catch (e) {
             console.error("handleIncoming error", e);
